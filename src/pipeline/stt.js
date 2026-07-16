@@ -1,5 +1,6 @@
 'use strict';
 
+const WebSocket = require('ws');
 const { createClient, LiveTranscriptionEvents } = require('@deepgram/sdk');
 const config = require('../config');
 const { error, info } = require('../logger');
@@ -19,7 +20,10 @@ class DeepgramSTT {
     this.connection = null;
     this._intentionalClose = false;
     this._reconnectTimer = null;
-    this.deepgram = createClient(config.DEEPGRAM_API_KEY);
+    // Explicit `ws` client — more reliable than Node's native WebSocket on servers
+    this.deepgram = createClient(config.DEEPGRAM_API_KEY, {
+      global: { websocket: { client: WebSocket } },
+    });
   }
 
   connect() {
@@ -33,9 +37,12 @@ class DeepgramSTT {
         sample_rate: 8000,
         channels: 1,
         interim_results: false,
-        utterance_end_ms: 1000,
         vad_events: true,
       });
+      // SDK skips setupConnection when a custom websocket client is provided
+      if (typeof this.connection.setupConnection === 'function') {
+        this.connection.setupConnection();
+      }
     } catch (err) {
       error('Deepgram connect failed', err);
       this._scheduleReconnect();

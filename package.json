@@ -5,7 +5,8 @@
   "main": "src/wss-server.js",
   "scripts": {
     "start": "node src/wss-server.js",
-    "eagi": "node src/eagi-bridge.js"
+    "eagi": "node src/eagi-bridge.js",
+    "verify:deepgram": "node scripts/verify-deepgram.js"
   },
   "engines": {
     "node": ">=18"
