@@ -1,0 +1,20 @@
+{
+  "name": "voice-bot",
+  "version": "1.0.0",
+  "description": "AI voice bot backend — VICIdial/Asterisk EAGI + Deepgram STT + Groq LLM + pre-recorded WAV",
+  "main": "src/wss-server.js",
+  "scripts": {
+    "start": "node src/wss-server.js",
+    "eagi": "node src/eagi-bridge.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@deepgram/sdk": "^3.9.0",
+    "asterisk-manager": "^0.2.0",
+    "dotenv": "^16.4.7",
+    "groq-sdk": "^0.15.0",
+    "ws": "^8.18.0"
+  }
+}
