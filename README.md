@@ -26,6 +26,7 @@ Asterisk (EAGI)  ←→  eagi-bridge.js  ←WSS→  wss-server.js
 cd voice-bot
 cp .env .env.local   # optional; edit .env directly
 npm install
+npm run verify:deepgram
 ```
 
 Edit `.env`:
@@ -40,9 +41,17 @@ ASTERISK_AMI_SECRET=yourpassword
 WSS_PORT=8080
 WSS_HOST=127.0.0.1
 RECORDINGS_DIR=/voice-bot/src/recordings/
+TRANSFER_EXTENSION=1000
+TRANSFER_CONTEXT=from-internal
 ```
 
 On the Asterisk host, set `WSS_HOST` to the IP of the machine running `wss-server.js` (or `127.0.0.1` if co-located).
+
+### Production VICIdial (auto-answer any call)
+
+For the full real-environment guide — AMI, dialplan `9001`, VICIdial Survey → EAGI, inbound DIDs, systemd, firewall, and go-live checklist — see:
+
+**[VICIDIAL-SETUP.md](./VICIDIAL-SETUP.md)**
 
 ## Recordings (required)
 
@@ -81,18 +90,13 @@ npm start
 **On Asterisk** — dialplan launches the bridge (do not start it manually in production):
 
 ```ini
-; When VICIdial places an outbound call, route it through EAGI
-[outbound-ai-campaign]
-exten => _X.,1,Answer()
-exten => _X.,n,EAGI(node /voice-bot/src/eagi-bridge.js)
-exten => _X.,n,Hangup()
-
-; Transfer target — human agent queue
-[from-internal]
-exten => 1000,1,Queue(sales_agents)
+[ai-voice-bot]
+exten => 9001,1,Answer()
+ same => n,EAGI(/usr/bin/node,/voice-bot/src/eagi-bridge.js)
+ same => n,Hangup()
 ```
 
-A copy of this snippet lives in `src/asterisk/dialplan.conf`.
+Point the VICIdial campaign **Survey Xfer Exten** (or inbound DID) to `9001`. Full dialplan + campaign steps: [VICIDIAL-SETUP.md](./VICIDIAL-SETUP.md). Sample file: `src/asterisk/dialplan.conf`.
 
 Ensure the Asterisk process can run `node` and reach `ws://WSS_HOST:WSS_PORT`. Export env for EAGI if needed:
 
@@ -147,14 +151,17 @@ voice-bot/
 │   │   ├── stt.js
 │   │   ├── llm.js
 │   │   ├── audio-player.js
-│   │   └── vad.js          # Optional local energy VAD fallback
+│   │   └── vad.js
 │   ├── asterisk/
 │   │   ├── ami.js
 │   │   └── dialplan.conf
 │   └── recordings/
+├── scripts/
+│   └── verify-deepgram.js
 ├── .env
 ├── package.json
-└── README.md
+├── README.md
+└── VICIDIAL-SETUP.md       # Full VICIdial production setup
 ```
 
 ## Out of scope (for now)

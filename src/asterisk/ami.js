@@ -4,9 +4,6 @@ const Ami = require('asterisk-manager');
 const config = require('../config');
 const { info, error } = require('../logger');
 
-/**
- * Persistent Asterisk AMI client — reconnects on drop.
- */
 class AsteriskAMI {
   constructor() {
     this.host = config.ASTERISK_AMI_HOST;
@@ -26,7 +23,6 @@ class AsteriskAMI {
       try {
         this.ami.disconnect();
       } catch (_) {
-        /* ignore */
       }
       this.ami = null;
     }
@@ -38,7 +34,7 @@ class AsteriskAMI {
       this.host,
       this.user,
       this.secret,
-      true // events
+      true
     );
 
     this.ami.keepConnected();
@@ -64,6 +60,21 @@ class AsteriskAMI {
       }
     });
 
+    // Tear down bot session when the SIP channel dies
+    const onChannelGone = (evt) => {
+      const channel = evt.channel || evt.Channel;
+      if (channel && typeof this._hangupHandler === 'function') {
+        try {
+          this._hangupHandler(channel);
+        } catch (err) {
+          error('[AMI] hangup handler error', err);
+        }
+      }
+    };
+    this.ami.on('hangup', onChannelGone);
+    this.ami.on('hanguprequest', onChannelGone);
+    this.ami.on('sessiontimeout', onChannelGone);
+
     if (config.DEBUG_AMI) {
       this.ami.on('managerevent', (evt) => {
         info(`[AMI] event ${evt.event || 'unknown'} ${JSON.stringify(evt)}`);
@@ -72,12 +83,12 @@ class AsteriskAMI {
   }
 
   /**
-   * Redirect a live channel to a human agent extension/queue.
-   * @param {string} channel
-   * @param {string} targetExtension
-   * @param {string} context
-   * @returns {Promise<object>}
+   * @param {(channel: string) => void} handler
    */
+  onHangup(handler) {
+    this._hangupHandler = handler;
+  }
+
   transferCall(channel, targetExtension, context) {
     return this._action({
       action: 'Redirect',
@@ -88,10 +99,6 @@ class AsteriskAMI {
     });
   }
 
-  /**
-   * @param {string} channel
-   * @returns {Promise<object>}
-   */
   hangup(channel) {
     return this._action({
       action: 'Hangup',

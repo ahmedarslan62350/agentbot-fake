@@ -20,6 +20,7 @@ class DeepgramSTT {
     this.connection = null;
     this._intentionalClose = false;
     this._reconnectTimer = null;
+    this._keepAliveTimer = null;
     // Explicit `ws` client — more reliable than Node's native WebSocket on servers
     this.deepgram = createClient(config.DEEPGRAM_API_KEY, {
       global: { websocket: { client: WebSocket } },
@@ -28,6 +29,14 @@ class DeepgramSTT {
 
   connect() {
     this._intentionalClose = false;
+
+    // Drop previous connection listeners before replacing
+    if (this.connection) {
+      try {
+        this.connection.removeAllListeners();
+      } catch (_) {}
+      this.connection = null;
+    }
 
     try {
       this.connection = this.deepgram.listen.live({
@@ -39,7 +48,6 @@ class DeepgramSTT {
         interim_results: false,
         vad_events: true,
       });
-      // SDK skips setupConnection when a custom websocket client is provided
       if (typeof this.connection.setupConnection === 'function') {
         this.connection.setupConnection();
       }
@@ -51,6 +59,7 @@ class DeepgramSTT {
 
     this.connection.on(LiveTranscriptionEvents.Open, () => {
       info('[STT] Deepgram connected');
+      this._startKeepAlive();
     });
 
     this.connection.on(LiveTranscriptionEvents.SpeechStarted, () => {
@@ -76,6 +85,7 @@ class DeepgramSTT {
     });
 
     this.connection.on(LiveTranscriptionEvents.Close, () => {
+      this._stopKeepAlive();
       info('[STT] Deepgram connection closed');
       if (!this._intentionalClose) {
         this._scheduleReconnect();
@@ -87,9 +97,10 @@ class DeepgramSTT {
    * @param {Buffer} audioChunk
    */
   send(audioChunk) {
-    if (!this.connection || !audioChunk || audioChunk.length === 0) return;
+    if (this._intentionalClose || !this.connection || !audioChunk || audioChunk.length === 0) {
+      return;
+    }
     try {
-      // deepgram-sdk v3: send() accepts Buffer / ArrayBuffer
       if (typeof this.connection.send === 'function') {
         this.connection.send(audioChunk);
       }
@@ -100,16 +111,20 @@ class DeepgramSTT {
 
   disconnect() {
     this._intentionalClose = true;
+    this._stopKeepAlive();
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
     if (this.connection) {
       try {
-        if (typeof this.connection.finish === 'function') {
-          this.connection.finish();
-        } else if (typeof this.connection.requestClose === 'function') {
+        this.connection.removeAllListeners();
+      } catch (_) {}
+      try {
+        if (typeof this.connection.requestClose === 'function') {
           this.connection.requestClose();
+        } else if (typeof this.connection.finish === 'function') {
+          this.connection.finish();
         }
       } catch (err) {
         error('Deepgram disconnect error', err);
@@ -118,12 +133,31 @@ class DeepgramSTT {
     }
   }
 
+  _startKeepAlive() {
+    this._stopKeepAlive();
+    this._keepAliveTimer = setInterval(() => {
+      if (this._intentionalClose || !this.connection) return;
+      try {
+        if (typeof this.connection.keepAlive === 'function') {
+          this.connection.keepAlive();
+        }
+      } catch (_) {}
+    }, 5000);
+  }
+
+  _stopKeepAlive() {
+    if (this._keepAliveTimer) {
+      clearInterval(this._keepAliveTimer);
+      this._keepAliveTimer = null;
+    }
+  }
+
   _scheduleReconnect() {
     if (this._intentionalClose || this._reconnectTimer) return;
     info('[STT] Reconnecting to Deepgram in 2s...');
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      this.connect();
+      if (!this._intentionalClose) this.connect();
     }, 2000);
   }
 }

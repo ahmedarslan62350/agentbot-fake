@@ -8,8 +8,26 @@ const { DeepgramSTT } = require('./pipeline/stt');
 const llm = require('./pipeline/llm');
 const { AsteriskAMI } = require('./asterisk/ami');
 
+/** @type {Map<string, object>} channel → session */
+const sessionsByChannel = new Map();
+/** @type {Set<object>} */
+const activeSessions = new Set();
+
 const ami = new AsteriskAMI();
 ami.connect();
+
+ami.onHangup((channel) => {
+  const session = sessionsByChannel.get(channel);
+  if (!session || session.closed) return;
+  info(`[WSS] AMI Hangup for ${channel} — closing bot session`);
+  session.disposition = session.disposition || 'HANGUP';
+  try {
+    if (session.ws && session.ws.readyState === session.ws.OPEN) {
+      session.ws.close();
+    }
+  } catch (_) {}
+  cleanupSession(session);
+});
 
 const wss = new WebSocketServer({ port: config.WSS_PORT });
 
@@ -27,7 +45,9 @@ wss.on('connection', (ws) => {
     isProcessing: false,
     disposition: null,
     closed: false,
+    introStarted: false,
   };
+  activeSessions.add(session);
 
   function wsSendAudio(chunk) {
     if (session.closed || ws.readyState !== ws.OPEN) return;
@@ -45,6 +65,12 @@ wss.on('connection', (ws) => {
     return session.channel || 'pending';
   }
 
+  function startIntro() {
+    if (session.closed || session.introStarted) return;
+    session.introStarted = true;
+    playAndMaybeContinue(session, 'intro');
+  }
+
   session.audioPlayer = new AudioPlayer(wsSendAudio);
 
   session.audioPlayer.on('interrupted', ({ elapsedMs }) => {
@@ -53,6 +79,7 @@ wss.on('connection', (ws) => {
   });
 
   const onSpeechStarted = () => {
+    if (session.closed) return;
     if (session.audioPlayer.isPlaying) {
       session.audioPlayer.stop();
     }
@@ -87,33 +114,34 @@ wss.on('connection', (ws) => {
   session.stt = new DeepgramSTT(onTranscript, onSpeechStarted);
   session.stt.connect();
 
-  // Kick off script with intro after a short settle
-  setTimeout(() => {
-    if (!session.closed) {
-      playAndMaybeContinue(session, 'intro');
-    }
-  }, 300);
+  // Fallback intro if call_start is delayed
+  const introFallback = setTimeout(() => startIntro(), 800);
 
   ws.on('message', (data, isBinary) => {
     if (session.closed) return;
 
-    const binary = isBinary || Buffer.isBuffer(data);
-
-    if (binary) {
-      session.stt.send(data);
+    // Node `ws`: text frames are often still Buffers — trust isBinary only
+    if (isBinary) {
+      if (session.stt) session.stt.send(data);
       return;
     }
 
     let msg;
     try {
-      msg = JSON.parse(data.toString());
+      const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+      msg = JSON.parse(text);
     } catch (_) {
       return;
     }
 
     if (msg.event === 'call_start') {
       session.channel = msg.channel || 'unknown';
+      if (session.channel && session.channel !== 'unknown') {
+        sessionsByChannel.set(session.channel, session);
+      }
       log(session.channel, 'call started');
+      clearTimeout(introFallback);
+      startIntro();
     } else if (msg.event === 'stop_generation') {
       session.audioPlayer.stop();
       wsSendJson({ event: 'stop_audio' });
@@ -121,11 +149,13 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    clearTimeout(introFallback);
     cleanupSession(session);
   });
 
   ws.on('error', (err) => {
     error(`[CALL ${channelId()}] WS error`, err);
+    clearTimeout(introFallback);
     cleanupSession(session);
   });
 });
@@ -193,9 +223,6 @@ function playAndMaybeContinue(session, filename) {
   session.audioPlayer.play(filename);
 }
 
-/**
- * Play a file and run callback on natural completion (not interrupt).
- */
 function playThen(session, filename, onDone) {
   return new Promise((resolve) => {
     log(session.channel || 'pending', `PLAYING: ${filename}.wav`);
@@ -251,6 +278,10 @@ function endCall(session, disposition, wsSendJson) {
 function cleanupSession(session) {
   if (session.closed) return;
   session.closed = true;
+  activeSessions.delete(session);
+  if (session.channel) {
+    sessionsByChannel.delete(session.channel);
+  }
   log(
     session.channel || 'pending',
     `session end disposition=${session.disposition || 'NONE'}`
@@ -259,12 +290,15 @@ function cleanupSession(session) {
     session.audioPlayer.stop();
   } catch (_) {}
   try {
-    session.stt.disconnect();
+    if (session.stt) session.stt.disconnect();
   } catch (_) {}
 }
 
 process.on('SIGINT', () => {
   info('[WSS] Shutting down...');
+  for (const session of activeSessions) {
+    cleanupSession(session);
+  }
   ami.disconnect();
   wss.close();
   process.exit(0);

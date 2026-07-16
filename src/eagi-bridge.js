@@ -2,7 +2,11 @@
 
 /**
  * EAGI audio bridge — runs ON the Asterisk server.
- * Launched by dialplan: EAGI(node /voice-bot/src/eagi-bridge.js)
+ * Launched by dialplan: EAGI(/usr/bin/node,/voice-bot/src/eagi-bridge.js)
+ *
+ * Optional args: host, port   OR   host:port
+ *   EAGI(/usr/bin/node,/voice-bot/src/eagi-bridge.js,127.0.0.1,8080)
+ *   EAGI(/usr/bin/node,/voice-bot/src/eagi-bridge.js,127.0.0.1:8080)
  *
  * fd 0 (stdin)  = raw PCM audio FROM Asterisk (caller)
  * fd 1 (stdout) = raw PCM audio TO Asterisk (playback)
@@ -13,26 +17,47 @@ const fs = require('fs');
 const WebSocket = require('ws');
 const path = require('path');
 
-// Load .env when present (Asterisk host may share the same tree)
 try {
   require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 } catch (_) {
-  /* dotenv optional on Asterisk box if env is exported */
+  /* optional */
 }
 
-const WSS_HOST = process.env.WSS_HOST || process.argv[2] || '127.0.0.1';
-const WSS_PORT = process.env.WSS_PORT || process.argv[3] || '8080';
-const WSS_URL = process.env.WSS_URL || `ws://${WSS_HOST}:${WSS_PORT}`;
+function resolveWssUrl() {
+  if (process.env.WSS_URL) return process.env.WSS_URL;
+
+  let host = process.env.WSS_HOST || process.argv[2] || '127.0.0.1';
+  let port = process.env.WSS_PORT || process.argv[3] || '8080';
+
+  // Dialplan often passes a single "127.0.0.1:8080" arg
+  if (host.includes(':') && !process.argv[3] && !process.env.WSS_PORT) {
+    const idx = host.lastIndexOf(':');
+    port = host.slice(idx + 1);
+    host = host.slice(0, idx);
+  }
+
+  // Guard against accidental "host:port:port"
+  if (host.includes(':')) {
+    const idx = host.lastIndexOf(':');
+    const maybePort = host.slice(idx + 1);
+    if (/^\d+$/.test(maybePort)) {
+      port = maybePort;
+      host = host.slice(0, idx);
+    }
+  }
+
+  return `ws://${host}:${port}`;
+}
+
+const WSS_URL = resolveWssUrl();
 
 let stopAudio = false;
 let exiting = false;
 
 function log(...args) {
-  // Log to stderr so stdout stays pure PCM for Asterisk
   console.error(`[eagi-bridge]`, ...args);
 }
 
-// Binary mode for audio pipes
 if (typeof process.stdin.setEncoding === 'function') {
   process.stdin.setEncoding(null);
 }
@@ -40,12 +65,10 @@ process.stdin.resume();
 
 let channel = process.env.AST_CHANNEL || process.env.CHANNEL || '';
 
-// Read AGI environment from fd 3 if available (EAGI control channel)
 function readAgiEnv() {
   return new Promise((resolve) => {
     let agiFd;
     try {
-      // Linux EAGI exposes AGI protocol on fd 3
       if (fs.existsSync('/dev/fd/3')) {
         agiFd = fs.createReadStream('/dev/fd/3', { encoding: 'utf8' });
       } else {
@@ -67,7 +90,6 @@ function readAgiEnv() {
 
     agiFd.on('data', (chunk) => {
       buf += chunk;
-      // AGI vars end with a blank line
       if (buf.includes('\n\n')) {
         clearTimeout(timeout);
         const lines = buf.split('\n');
@@ -108,10 +130,9 @@ async function main() {
     );
   });
 
-  // Asterisk → WSS (caller audio for STT)
   process.stdin.on('data', (chunk) => {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(chunk);
+      ws.send(chunk, { binary: true });
     }
   });
 
@@ -120,11 +141,9 @@ async function main() {
     cleanup(ws, 0);
   });
 
-  // WSS → Asterisk (playback) + control JSON
   ws.on('message', (data, isBinary) => {
-    const binary = isBinary || Buffer.isBuffer(data);
-
-    if (binary) {
+    // Trust isBinary only — text frames may still be Buffers in Node
+    if (isBinary) {
       if (!stopAudio) {
         try {
           process.stdout.write(data);
@@ -137,7 +156,8 @@ async function main() {
 
     let msg;
     try {
-      msg = JSON.parse(data.toString());
+      const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+      msg = JSON.parse(text);
     } catch (_) {
       return;
     }
@@ -145,7 +165,6 @@ async function main() {
     if (msg.event === 'stop_audio') {
       stopAudio = true;
       log('stop_audio — pausing playback to stdout');
-      // Brief pause then allow new audio
       setTimeout(() => {
         stopAudio = false;
       }, 50);
